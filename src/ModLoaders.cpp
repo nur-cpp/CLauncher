@@ -2,6 +2,7 @@
 #include "version_manager.h"
 #include "JavaManager.h"
 #include "paths.h"
+#include "safety.h"
 #include "curl_tls.h"
 #include "logger.h"
 #include "ProcessRunner.h"
@@ -43,20 +44,48 @@ using namespace downloader;
 namespace {
     bool maven_relative_path(const std::string& name, std::string& out)
     {
+        // Augmented Maven coordinate: <group>:<artifact>:<version>[:classifier][@ext].
+        out.clear();
+        std::string coord = name;
+        const size_t at = coord.find('@');
+        if (at != std::string::npos) {
+            if (coord.find('@', at + 1) != std::string::npos) return false;
+            if (!safety::safe_segment(coord.substr(at + 1))) return false;
+            coord.resize(at);
+        }
+
         std::vector<std::string> parts;
-        size_t start = 0, end = 0;
-        while ((end = name.find(':', start)) != std::string::npos) {
-            parts.push_back(name.substr(start, end - start));
+        size_t start = 0;
+        for (;;) {
+            const size_t end = coord.find(':', start);
+            parts.push_back(coord.substr(start, end == std::string::npos ? end : end - start));
+            if (end == std::string::npos) break;
             start = end + 1;
         }
-        parts.push_back(name.substr(start));
-        if (parts.size() < 3 || parts[0].empty() || parts[1].empty() || parts[2].empty()) return false;
+        if (parts.size() < 3 || parts.size() > 4) return false;
 
-        std::string group = parts[0];
-        std::replace(group.begin(), group.end(), '.', '/');
-        out = group + "/" + parts[1] + "/" + parts[2] + "/" +
-              parts[1] + "-" + parts[2] +
-              (parts.size() > 3 && !parts[3].empty() ? "-" + parts[3] : "") + ".jar";
+        std::string group_path;
+        start = 0;
+        for (;;) {
+            const size_t dot = parts[0].find('.', start);
+            const std::string piece = parts[0].substr(
+                start, dot == std::string::npos ? dot : dot - start);
+            if (!safety::safe_segment(piece)) return false;
+            if (!group_path.empty()) group_path += '/';
+            group_path += piece;
+            if (dot == std::string::npos) break;
+            start = dot + 1;
+        }
+        if (!safety::safe_segment(parts[1]) || !safety::safe_segment(parts[2])) return false;
+        const std::string classifier = (parts.size() == 4) ? parts[3] : "";
+        if (!classifier.empty() && !safety::safe_segment(classifier)) return false;
+
+        std::string rel = group_path + "/" + parts[1] + "/" + parts[2] + "/" +
+                          parts[1] + "-" + parts[2] +
+                          (classifier.empty() ? "" : "-" + classifier) + ".jar";
+        fs::path checked_rel;
+        if (!safety::safe_rel_path(rel, checked_rel)) return false;
+        out = checked_rel.generic_string();
         return true;
     }
 
@@ -148,6 +177,10 @@ std::string MinecraftInstaller::findFabricDir(const std::string& mc_version)
 std::string MinecraftInstaller::installFabric(const std::string& version)
 {
     g_cancel_requested.store(false);
+    if (!safety::safe_segment(version)) {
+        set_install_error("Invalid Minecraft version for Fabric");
+        return "";
+    }
     fs::path fabric_temp_dir;
     try {
         fs::path minecraft_dir = launcher_paths::shared_dir();
@@ -176,16 +209,7 @@ std::string MinecraftInstaller::installFabric(const std::string& version)
 
 
         std::string loader_version = FabricVersionMap::getLoaderForVersion(version);
-        auto is_safe_token_local = [](const std::string& s) {
-            if (s.empty()) return false;
-            for (char c : s) {
-                if (!(std::isalnum((unsigned char)c) || c == '.' ||
-                      c == '_' || c == '-' || c == '+'))
-                    return false;
-            }
-            return true;
-        };
-        if (!is_safe_token_local(version) || !is_safe_token_local(loader_version)) {
+        if (!safety::safe_segment(loader_version)) {
             set_install_error("Invalid version/loader string");
             return "";
         }
@@ -299,7 +323,8 @@ std::string MinecraftInstaller::installFabric(const std::string& version)
                     if (!lib.contains("name")) continue;
                     std::string rel;
                     if (!maven_relative_path(lib["name"].get<std::string>(), rel)) continue;
-                    fs::path dest = minecraft_dir / "libraries" / rel;
+                    fs::path dest = safety::join_checked(minecraft_dir / "libraries", rel);
+                    if (dest.empty()) continue;
                     if (fs::exists(dest)) continue;
                     if (fs::exists(fabric_dir / "libraries" / rel)) continue;
                     if (fs::exists(minecraft_dir / "versions" / version / "libraries" / rel)) continue;
@@ -322,7 +347,13 @@ std::string MinecraftInstaller::installFabric(const std::string& version)
             return "";
         }
 
-        fs::path installed_fabric_dir = minecraft_dir / "versions" / found_folder;
+        fs::path installed_fabric_dir = safety::join_checked(minecraft_dir / "versions", found_folder);
+        if (installed_fabric_dir.empty()) {
+            set_install_error("Unsafe Fabric version directory");
+            std::error_code cleanup_ec;
+            fs::remove_all(fabric_temp_dir, cleanup_ec);
+            return "";
+        }
         std::error_code pre_ec;
         fs::remove_all(installed_fabric_dir, pre_ec);
         std::error_code replace_ec;
@@ -353,8 +384,8 @@ std::string MinecraftInstaller::installForge(const std::string& mc_version)
     g_last_error.clear();
 
     try {
-        if (mc_version.empty()) {
-            set_install_error("Empty Minecraft version for Forge");
+        if (!safety::safe_segment(mc_version)) {
+            set_install_error("Invalid Minecraft version for Forge");
             return "";
         }
 
@@ -430,9 +461,17 @@ std::string MinecraftInstaller::installForge(const std::string& mc_version)
                 set_install_error("No Legacy Forge build found for Minecraft " + mc_version);
                 return "";
             }
+            if (!safety::safe_segment(raw_prism_version) || !safety::safe_segment(forge_version)) {
+                set_install_error("Unsafe Forge version in Prism metadata");
+                return "";
+            }
 
             const std::string expected_id = id_prefix + forge_version;
-            const fs::path installed_dir = versions_dir / expected_id;
+            const fs::path installed_dir = safety::join_checked(versions_dir, expected_id);
+            if (installed_dir.empty()) {
+                set_install_error("Unsafe Forge version directory");
+                return "";
+            }
             std::error_code mk_ec;
             fs::create_directories(installed_dir, mk_ec);
 
@@ -470,6 +509,11 @@ std::string MinecraftInstaller::installForge(const std::string& mc_version)
                     auto& art = lib["downloads"]["artifact"];
                     std::string art_path = art.value("path", "");
                     std::string art_url  = art.value("url", "");
+                    fs::path art_rel;
+                    if (!safety::safe_rel_path(art_path, art_rel)) {
+                        set_install_error("Unsafe Forge artifact path in metadata");
+                        return "";
+                    }
 
                     std::string prism_version;
                     size_t forge_pos = art_path.find("/forge/");
@@ -500,25 +544,11 @@ std::string MinecraftInstaller::installForge(const std::string& mc_version)
 
                 if (has_artifact) continue;
 
-                std::vector<std::string> parts;
-                size_t start = 0, end = 0;
-                while ((end = name.find(':', start)) != std::string::npos) {
-                    parts.push_back(name.substr(start, end - start));
-                    start = end + 1;
+                std::string maven_path;
+                if (!maven_relative_path(name, maven_path)) {
+                    set_install_error("Invalid Maven coordinate in Forge metadata");
+                    return "";
                 }
-                parts.push_back(name.substr(start));
-                if (parts.size() < 3 || parts[0].empty() || parts[1].empty() || parts[2].empty())
-                    continue;
-
-                std::string group_path = parts[0];
-                std::replace(group_path.begin(), group_path.end(), '.', '/');
-                const std::string artifact   = parts[1];
-                const std::string version    = parts[2];
-                const std::string classifier = (parts.size() > 3) ? parts[3] : "";
-
-                const std::string jar_name = artifact + "-" + version +
-                    (classifier.empty() ? "" : "-" + classifier) + ".jar";
-                const std::string maven_path = group_path + "/" + artifact + "/" + version + "/" + jar_name;
 
                 std::string base = lib.value("url", std::string());
                 if (base.empty()
@@ -590,6 +620,10 @@ std::string MinecraftInstaller::installForge(const std::string& mc_version)
                 set_install_error("No Modern Forge build found for Minecraft " + mc_version);
                 return "";
             }
+            if (!safety::safe_segment(forge_ver)) {
+                set_install_error("Unsafe Forge version in promotions metadata");
+                return "";
+            }
 
             // Защита от дублирования версии в URL (например, 1.20.1-1.20.1-47.1.0)
             std::string full_ver = forge_ver;
@@ -598,11 +632,20 @@ std::string MinecraftInstaller::installForge(const std::string& mc_version)
             }
 
             const std::string expected_id = id_prefix + forge_ver;
-            const fs::path installed_dir = versions_dir / expected_id;
+            const fs::path installed_dir = safety::join_checked(versions_dir, expected_id);
+            if (installed_dir.empty()) {
+                set_install_error("Unsafe Forge version directory");
+                return "";
+            }
             fs::create_directories(installed_dir, ec);
 
             const std::string installer_name = "forge-" + full_ver + "-installer.jar";
-            const fs::path installer_path = launcher_paths::cache_dir() / installer_name;
+            const fs::path installer_path =
+                safety::join_checked(launcher_paths::cache_dir(), installer_name);
+            if (installer_path.empty()) {
+                set_install_error("Unsafe Forge installer path");
+                return "";
+            }
 
             if (!fs::exists(installer_path)) {
                 LOG_INFO("Downloading Modern Forge Installer...");
@@ -680,13 +723,7 @@ std::string MinecraftInstaller::installForge(const std::string& mc_version)
 namespace {
     bool is_safe_token(const std::string& s)
     {
-        if (s.empty()) return false;
-        for (char c : s) {
-            if (!(std::isalnum((unsigned char)c) || c == '.' ||
-                  c == '_' || c == '-' || c == '+'))
-                return false;
-        }
-        return true;
+        return safety::safe_segment(s);
     }
 
     // path_utf8 удалена отсюда, так как она теперь наверху
@@ -797,7 +834,11 @@ std::string MinecraftInstaller::installQuilt(const std::string& mc_version)
             lib["downloads"]["artifact"]["url"]  = base + rel;
         }
 
-        const fs::path installed_dir = launcher_paths::shared_versions_dir() / expected_id;
+        const fs::path installed_dir = safety::join_checked(launcher_paths::shared_versions_dir(), expected_id);
+        if (installed_dir.empty()) {
+            set_install_error("Unsafe Quilt version directory");
+            return "";
+        }
         fs::create_directories(installed_dir);
 
         const fs::path profile_json = installed_dir / (expected_id + ".json");
@@ -889,9 +930,18 @@ std::string MinecraftInstaller::installNeoForge(const std::string& mc_version)
             return "";
         }
 
+        if (!safety::safe_segment(expected_id)) {
+            set_install_error("Unsafe NeoForge version id");
+            return "";
+        }
         const std::string installer_name =
             artifact + "-" + neoforge_version + "-installer.jar";
-        const fs::path installer_path = launcher_paths::cache_dir() / installer_name;
+        const fs::path installer_path =
+            safety::join_checked(launcher_paths::cache_dir(), installer_name);
+        if (installer_path.empty()) {
+            set_install_error("Unsafe NeoForge installer path");
+            return "";
+        }
         if (!fs::exists(installer_path)) {
             LOG_INFO("Downloading NeoForge Installer...");
             fs::create_directories(installer_path.parent_path());
@@ -956,7 +1006,11 @@ std::string MinecraftInstaller::installNeoForge(const std::string& mc_version)
             return "";
         }
 
-        const fs::path installed_dir = launcher_paths::shared_versions_dir() / expected_id;
+        const fs::path installed_dir = safety::join_checked(launcher_paths::shared_versions_dir(), expected_id);
+        if (installed_dir.empty()) {
+            set_install_error("Unsafe NeoForge version directory");
+            return "";
+        }
         if (!fs::is_regular_file(installed_dir / (expected_id + ".json"))) {
             log_output_lines("NeoForge installer: ", neoforge_out);
             set_install_error("NeoForge version not found after install: " + expected_id);

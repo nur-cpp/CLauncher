@@ -4,6 +4,7 @@
 #include "paths.h"
 #include "logger.h"
 #include "Downloader.h"
+#include "safety.h"
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -70,16 +71,29 @@ namespace {
 #endif
         std::vector<fs::path> native_jars;
         std::vector<std::string> jar_ids;
+        if (!metadata.contains("libraries") || !metadata["libraries"].is_array()) {
+            set_install_error("Metadata has no libraries section");
+            return false;
+        }
         for (const auto& library : metadata["libraries"]) {
-            if (!library_allowed(library)) continue;
-            if (!library.contains("downloads")) continue;
+            if (!library.is_object() || !library_allowed(library)) continue;
+            if (!library.contains("downloads") || !library["downloads"].is_object()) continue;
             const auto& downloads = library["downloads"];
-            if (!downloads.contains("classifiers") || !downloads["classifiers"].contains(native_classifier)) continue;
-            auto native_info = downloads["classifiers"][native_classifier];
+            if (!downloads.contains("classifiers") || !downloads["classifiers"].is_object() ||
+                !downloads["classifiers"].contains(native_classifier)) continue;
+            const auto& native_info = downloads["classifiers"][native_classifier];
+            if (!native_info.is_object()) {
+                set_install_error("Malformed native classifier entry");
+                return false;
+            }
             std::string url = native_info["url"];
-            std::string path = native_info["path"];
+            const std::string path = native_info.value("path", std::string());
             std::string native_sha = native_info.value("sha1", std::string());
-            fs::path dest_jar = version_dir / "libraries" / path;
+            fs::path dest_jar = safety::join_checked(version_dir / "libraries", path);
+            if (dest_jar.empty()) {
+                set_install_error("Unsafe native library path in metadata");
+                return false;
+            }
             native_jars.push_back(dest_jar);
             std::string id = !native_sha.empty() ? native_sha : path;
             jar_ids.push_back(id + " " + dest_jar.filename().string());
@@ -114,11 +128,16 @@ namespace {
             const auto& jar = native_jars[i];
             std::string native_sha, url;
             for (const auto& library : metadata["libraries"]) {
-                if (!library_allowed(library) || !library.contains("downloads")) continue;
+                if (!library.is_object() || !library_allowed(library)) continue;
+                if (!library.contains("downloads") || !library["downloads"].is_object()) continue;
                 const auto& downloads = library["downloads"];
-                if (!downloads.contains("classifiers") || !downloads["classifiers"].contains(native_classifier)) continue;
-                auto info = downloads["classifiers"][native_classifier];
-                if (version_dir / "libraries" / info["path"].get<std::string>() == jar) {
+                if (!downloads.contains("classifiers") || !downloads["classifiers"].is_object() ||
+                    !downloads["classifiers"].contains(native_classifier)) continue;
+                const auto& info = downloads["classifiers"][native_classifier];
+                if (!info.is_object()) continue;
+                const fs::path candidate = safety::join_checked(
+                    version_dir / "libraries", info.value("path", std::string()));
+                if (!candidate.empty() && candidate == jar) {
                     url = info["url"]; native_sha = info.value("sha1", ""); break;
                 }
             }
@@ -145,12 +164,17 @@ namespace {
 }
 
 bool MinecraftInstaller::install(const std::string& version) {
+    if (!safety::safe_segment(version)) {
+        set_install_error("Unsafe Minecraft version id");
+        return false;
+    }
     g_cancel_requested.store(false);
     reset_speed_state();
     g_last_error.clear();
     try {
         fs::path minecraft = launcher_paths::shared_dir();
-        fs::path version_dir = minecraft / "versions" / version;
+        fs::path version_dir = safety::join_checked(minecraft / "versions", version);
+        if (version_dir.empty()) { set_install_error("Unsafe version directory"); return false; }
         fs::path version_json = version_dir / (version + ".json");
         fs::path client_jar = version_dir / (version + ".jar");
 

@@ -2,6 +2,7 @@
 #include "curl_tls.h"
 #include "logger.h"
 #include "paths.h"
+#include "safety.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
@@ -181,9 +182,19 @@ std::vector<VersionManager::Version> VersionManager::parse_manifest() {
             return versions;
         }
 
+        size_t skipped = 0;
         for (const auto& v : manifest["versions"]) {
+            if (!v.is_object() || !v.contains("id") || !v["id"].is_string()) {
+                ++skipped;
+                continue;
+            }
+            const std::string id = v["id"].get<std::string>();
+            if (!safety::safe_segment(id)) {
+                ++skipped;
+                continue;
+            }
             versions.push_back(Version{
-                .id = v.value("id", "unknown"),
+                .id = id,
                 .type = v.value("type", "unknown"),
                 .url = v.value("url", ""),
                 .sha1 = v.value("sha1", ""),
@@ -192,6 +203,7 @@ std::vector<VersionManager::Version> VersionManager::parse_manifest() {
             });
         }
 
+        if (skipped > 0) LOG_WARN("Skipped " << skipped << " manifest entries with invalid version id");
         LOG_INFO("Parsed " << versions.size() << " versions from manifest");
         return versions;
 

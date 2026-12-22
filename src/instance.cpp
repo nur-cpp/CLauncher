@@ -1,6 +1,9 @@
 #include "instance.h"
 #include "logger.h"
+#include "safety.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <nlohmann/json.hpp>
 
@@ -31,20 +34,49 @@ bool Instance::load(const std::filesystem::path& path) {
         LOG_ERROR(std::string("instance: bad json: ") + e.what());
         return false;
     }
+    if (!j.is_object()) {
+        LOG_ERROR("instance: instance.json root must be an object");
+        return false;
+    }
+    const auto root = path.parent_path();
+    const std::string folder_name = root.filename().string();
+
+    std::string mc_version_val, version_id_val, java_path_val, nickname_val;
+    ModLoader loader_val;
+    int memory_val = 2048;
     try {
-        root_path  = path.parent_path();
-        name       = j.value("name", root_path.filename().string());
-        mc_version = j.value("mc_version", "");
-        version_id = j.value("version_id", mc_version);
-        mod_loader = modloader_from_str(j.value("mod_loader", "vanilla"));
-        memory_mb  = j.value("memory_mb", 2048);
-        java_path  = j.value("java_path", "");
-        nickname   = j.value("nickname", "");
+        mc_version_val = j.value("mc_version", std::string());
+        version_id_val = j.value("version_id", mc_version_val);
+        loader_val = modloader_from_str(j.value("mod_loader", std::string("vanilla")));
+        if (j.contains("memory_mb")) {
+            const auto& m = j["memory_mb"];
+            if (!m.is_number_integer()) throw std::runtime_error("memory_mb must be an integer");
+            if (m.is_number_unsigned()) {
+                memory_val = static_cast<int>(std::clamp<uint64_t>(m.get<uint64_t>(), 512, 4096));
+            } else {
+                memory_val = static_cast<int>(std::clamp<int64_t>(m.get<int64_t>(), 512, 4096));
+            }
+        }
+        java_path_val = j.value("java_path", std::string());
+        nickname_val = j.value("nickname", std::string());
     } catch (const std::exception& e) {
         LOG_ERROR(std::string("instance: field error: ") + e.what());
         return false;
     }
-    if (version_id.empty()) version_id = mc_version;
+    if (version_id_val.empty()) version_id_val = mc_version_val;
+    if (!safety::safe_segment(mc_version_val) || !safety::safe_segment(version_id_val)) {
+        LOG_ERROR("instance: unsafe version id in instance.json");
+        return false;
+    }
+
+    root_path  = root;
+    name       = folder_name;
+    mc_version = std::move(mc_version_val);
+    version_id = std::move(version_id_val);
+    mod_loader = loader_val;
+    memory_mb  = memory_val;
+    java_path  = std::move(java_path_val);
+    nickname   = std::move(nickname_val);
     return true;
 }
 

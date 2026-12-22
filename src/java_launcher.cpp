@@ -2,6 +2,7 @@
 #include "JavaManager.h"
 #include "paths.h"
 #include "logger.h"
+#include "safety.h"
 
 #include <cstdlib>
 #include <sstream>
@@ -154,30 +155,55 @@ static std::string getOptimizationFlags(int javaVersion) {
 static bool parse_maven_name(const std::string& lib_name, std::string& group_path,
                              std::string& artifact, std::string& lib_version,
                              std::string& classifier) {
+    // <group>:<artifact>:<version>[:classifier][@extension]; suffix @ext проверяем,
+    // но сохраняем прежний поиск .jar-файлов на classpath.
+    group_path.clear();
+    artifact.clear();
+    lib_version.clear();
+    classifier.clear();
+
+    std::string coord = lib_name;
+    const size_t at = coord.find('@');
+    if (at != std::string::npos) {
+        if (coord.find('@', at + 1) != std::string::npos) return false;
+        if (!safety::safe_segment(coord.substr(at + 1))) return false;
+        coord.resize(at);
+    }
+
     std::vector<std::string> parts;
-    size_t start = 0, end = 0;
-    while ((end = lib_name.find(':', start)) != std::string::npos) {
-        parts.push_back(lib_name.substr(start, end - start));
+    size_t start = 0;
+    for (;;) {
+        const size_t end = coord.find(':', start);
+        parts.push_back(coord.substr(start, end == std::string::npos ? end : end - start));
+        if (end == std::string::npos) break;
         start = end + 1;
     }
-    parts.push_back(lib_name.substr(start));
-    if (parts.size() < 3) return false;
+    if (parts.size() < 3 || parts.size() > 4) return false;
 
-    group_path = parts[0];
-    std::replace(group_path.begin(), group_path.end(), '.', '/');
+    std::string group;
+    start = 0;
+    for (;;) {
+        const size_t dot = parts[0].find('.', start);
+        const std::string piece = parts[0].substr(
+            start, dot == std::string::npos ? dot : dot - start);
+        if (!safety::safe_segment(piece)) return false;
+        if (!group.empty()) group += '/';
+        group += piece;
+        if (dot == std::string::npos) break;
+        start = dot + 1;
+    }
+
+    if (!safety::safe_segment(parts[1]) || !safety::safe_segment(parts[2])) return false;
+    const std::string cls = (parts.size() == 4) ? parts[3] : "";
+    if (!cls.empty() && !safety::safe_segment(cls)) return false;
+
+    fs::path group_fs;
+    if (!safety::safe_rel_path(group, group_fs)) return false;
+
+    group_path = group_fs.generic_string();
     artifact = parts[1];
     lib_version = parts[2];
-    classifier = (parts.size() > 3) ? parts[3] : "";
-
-    // --- ФИКС ДЛЯ NEOFORGE: Убираем @jar из версии и классификатора ---
-    size_t at_pos = lib_version.find('@');
-    if (at_pos != std::string::npos) 
-        lib_version = lib_version.substr(0, at_pos);
-    
-    at_pos = classifier.find('@');
-    if (at_pos != std::string::npos) 
-        classifier = classifier.substr(0, at_pos);
-
+    classifier = cls;
     return true;
 }
 
@@ -222,10 +248,11 @@ static bool library_allowed(const json& lib) {
 
     bool allowed = false;
     for (const auto& rule : lib["rules"]) {
-        if (!rule.contains("action")) continue;
+        if (!rule.is_object() || !rule.contains("action") || !rule["action"].is_string()) continue;
 
         bool os_match = true;
         if (rule.contains("os") && rule["os"].contains("name")) {
+            if (!rule["os"]["name"].is_string()) continue;
 #if defined(_WIN32)
             const std::string current_os = "windows";
 #elif defined(__APPLE__)
@@ -643,11 +670,24 @@ static bool launch_impl(const std::string& nickname_raw,
                         const std::string& java_override,
                         bool wait_for_exit) {
 
+    if (!safety::safe_segment(version)) {
+        LOG_ERROR("Unsafe version id rejected");
+        return false;
+    }
+    if (!mc_version_hint.empty() && !safety::safe_segment(mc_version_hint)) {
+        LOG_ERROR("Unsafe Minecraft version hint rejected");
+        return false;
+    }
+
     const std::string nickname = sanitize_username(nickname_raw);
 
     fs::path minecraft_dir = launcher_paths::shared_dir();
     fs::path versions_dir  = launcher_paths::shared_versions_dir();
-    fs::path version_dir   = versions_dir / version;
+    fs::path version_dir   = safety::join_checked(versions_dir, version);
+    if (version_dir.empty()) {
+        LOG_ERROR("Version directory escapes versions root");
+        return false;
+    }
 
     JavaManager javaManager;
     std::string java_path;
@@ -688,28 +728,43 @@ static bool launch_impl(const std::string& nickname_raw,
         if (file.is_open()) {
             try {
                 file >> profile;
-                if (profile.contains("mainClass")) {
+                if (profile.contains("mainClass") && profile["mainClass"].is_string()) {
                     mainClass = profile["mainClass"].get<std::string>();
                     main_class_from_profile = true;
                     LOG_INFO("MainClass from profile: " << mainClass);
                 }
-                if (profile.contains("assetIndex") && profile["assetIndex"].contains("id")) {
-                    assetIndex = profile["assetIndex"]["id"].get<std::string>();
+                if (profile.contains("assetIndex")) {
+                    if (!profile["assetIndex"].is_object() || !profile["assetIndex"].contains("id") ||
+                        !profile["assetIndex"]["id"].is_string()) {
+                        LOG_ERROR("Malformed assetIndex in version profile");
+                        return false;
+                    }
+                    const std::string ai_id = profile["assetIndex"]["id"].get<std::string>();
+                    if (!safety::safe_segment(ai_id)) {
+                        LOG_ERROR("Unsafe assetIndex id in version profile");
+                        return false;
+                    }
+                    assetIndex = ai_id;
                     LOG_INFO("AssetIndex from profile: " << assetIndex);
                 }
                 
-                if (isFabric || isForge || isQuilt || isNeoForge) {
-                    if (profile.contains("inheritsFrom")) {
+                if (profile.contains("inheritsFrom")) {
+                    if (!profile["inheritsFrom"].is_string() ||
+                        !safety::safe_segment(profile["inheritsFrom"].get<std::string>())) {
+                        LOG_ERROR("Unsafe inheritsFrom in version profile");
+                        return false;
+                    }
+                    if (isFabric || isForge || isQuilt || isNeoForge) {
                         mcVersion = profile["inheritsFrom"].get<std::string>();
+                    }
+                } else if (isFabric || isForge || isQuilt || isNeoForge) {
+                    size_t forgePos = version.find("-forge-");
+                    if (forgePos != std::string::npos) {
+                        mcVersion = version.substr(0, forgePos);
                     } else {
-                        size_t forgePos = version.find("-forge-");
-                        if (forgePos != std::string::npos) {
-                            mcVersion = version.substr(0, forgePos);
-                        } else {
-                            size_t lastDash = version.rfind('-');
-                            if (lastDash != std::string::npos) {
-                                mcVersion = version.substr(lastDash + 1);
-                            }
+                        size_t lastDash = version.rfind('-');
+                        if (lastDash != std::string::npos) {
+                            mcVersion = version.substr(lastDash + 1);
                         }
                     }
                 }
@@ -721,17 +776,28 @@ static bool launch_impl(const std::string& nickname_raw,
         LOG_WARN("profile.json not found, using fallback");
     }
 
+    if (!safety::safe_segment(mcVersion)) {
+        LOG_ERROR("Unsafe Minecraft version resolved from profile");
+        return false;
+    }
+
     {
         std::string inherit = mcVersion;
         if (assetIndex == "legacy" && !inherit.empty()) {
-            fs::path vjson = versions_dir / inherit / (inherit + ".json");
-            if (fs::exists(vjson)) {
+            fs::path vjson = safety::join_checked(versions_dir, inherit + "/" + inherit + ".json");
+            if (!vjson.empty() && fs::exists(vjson)) {
                 try {
                     json vj;
                     std::ifstream vf(vjson);
                     vf >> vj;
-                    if (vj.contains("assetIndex") && vj["assetIndex"].contains("id")) {
-                        assetIndex = vj["assetIndex"]["id"].get<std::string>();
+                    if (vj.contains("assetIndex") && vj["assetIndex"].is_object() &&
+                        vj["assetIndex"].contains("id") && vj["assetIndex"]["id"].is_string()) {
+                        const std::string ai_id = vj["assetIndex"]["id"].get<std::string>();
+                        if (!safety::safe_segment(ai_id)) {
+                            LOG_ERROR("Unsafe assetIndex id in inherited version profile");
+                            return false;
+                        }
+                        assetIndex = ai_id;
                         LOG_INFO("AssetIndex inherited from " << inherit
                                  << ": " << assetIndex);
                     }
@@ -752,29 +818,31 @@ static bool launch_impl(const std::string& nickname_raw,
         LOG_INFO("Fabric main class forced: " << mainClass);
     }
 
-    fs::path vanilla_dir = versions_dir / mcVersion;
+    fs::path vanilla_dir = safety::join_checked(versions_dir, mcVersion);
+    if (vanilla_dir.empty()) {
+        LOG_ERROR("Vanilla version directory escapes versions root");
+        return false;
+    }
 
     auto find_library = [&](const std::string& group_path, const std::string& artifact,
                         const std::string& lib_version, const std::string& classifier) -> fs::path {
         std::string jar_name = artifact + "-" + lib_version +
                                (classifier.empty() ? "" : "-" + classifier) + ".jar";
-        fs::path lib_path = version_dir / "libraries" / group_path / artifact / lib_version / jar_name;
-        if (fs::exists(lib_path)) return lib_path;
-        lib_path = vanilla_dir / "libraries" / group_path / artifact / lib_version / jar_name;
-        if (fs::exists(lib_path)) return lib_path;
-        lib_path = launcher_paths::shared_libraries_dir() / group_path / artifact / lib_version / jar_name;
-        if (fs::exists(lib_path)) return lib_path;
+        const std::string rel = group_path + "/" + artifact + "/" + lib_version + "/" + jar_name;
+        const fs::path roots[] = {
+            version_dir / "libraries",
+            vanilla_dir / "libraries",
+            launcher_paths::shared_libraries_dir()
+        };
+        for (const auto& root : roots) {
+            const fs::path lib_path = safety::join_checked(root, rel);
+            if (!lib_path.empty() && fs::exists(lib_path)) return lib_path;
+        }
 
         if (artifact == "forge" && group_path == "net/minecraftforge") {
-            const fs::path bases[] = {
-                version_dir / "libraries" / group_path / artifact,
-                vanilla_dir / "libraries" / group_path / artifact,
-                launcher_paths::shared_libraries_dir() / group_path / artifact
-            };
-            const std::string suffix = classifier.empty()
-                ? std::string(".jar")
-                : ("-" + classifier + ".jar");
-            for (const auto& base : bases) {
+            for (const auto& root : roots) {
+                const fs::path base = safety::join_checked(root, group_path + "/" + artifact);
+                if (base.empty()) continue;
                 std::error_code ec2;
                 if (!fs::exists(base, ec2)) continue;
                 for (const auto& sub : fs::directory_iterator(base, ec2)) {
@@ -783,9 +851,12 @@ static bool launch_impl(const std::string& nickname_raw,
                         if (ec2 || !f.is_regular_file()) continue;
                         const std::string fn = f.path().filename().string();
                         if (fn.rfind("forge-", 0) != 0) continue;
+                        const std::string suffix = classifier.empty()
+                            ? std::string(".jar")
+                            : ("-" + classifier + ".jar");
                         if (fn.size() < suffix.size()) continue;
                         if (fn.compare(fn.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
-                        return f.path();
+                        if (safety::is_inside(base, f.path())) return f.path();
                     }
                 }
             }
@@ -810,9 +881,9 @@ static bool launch_impl(const std::string& nickname_raw,
     std::vector<LibraryCandidate> library_candidates;
 
     auto add_libraries_from = [&](const json& prof) {
-        if (prof.is_null() || !prof.contains("libraries")) return;
+        if (prof.is_null() || !prof.contains("libraries") || !prof["libraries"].is_array()) return;
         for (const auto& lib : prof["libraries"]) {
-            if (!lib.contains("name")) continue;
+            if (!lib.is_object() || !lib.contains("name") || !lib["name"].is_string()) continue;
             if (!library_allowed(lib)) continue;
             
             if (lib.contains("natives") &&
