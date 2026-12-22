@@ -659,6 +659,69 @@ static bool is_version_less(const std::string& v, int target_major, int target_m
     return pat < target_patch;
 }
 
+// Narrator (диктор) самой Minecraft раздражает речью при старте игры.
+// Перед каждым запуском, для любой версии/инстанса, приводим в options.txt:
+//   narrator:0              — сам диктор выключен (есть с 1.12)
+//   onboardAccessibility:   — нет экрана приветствия, который вслух
+//   false                     предлагает включить диктор (есть с 1.19.4)
+//   narratorHotkey:false    — Ctrl+B не включит диктор обратно (с 1.20.2)
+// Старые версии лишние строки просто игнорируют, остальные настройки
+// в options.txt не трогаем.
+static void disable_narrator_in_options(const fs::path& game_dir) {
+    std::error_code ec;
+    fs::create_directories(game_dir, ec);
+    if (ec) return;
+
+    const fs::path options_path = game_dir / "options.txt";
+    std::string content;
+    {
+        std::ifstream in(options_path, std::ios::binary);
+        if (in) {
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            content = ss.str();
+        }
+    }
+
+    const std::string wanted_keys[3] = {"narrator", "narratorHotkey", "onboardAccessibility"};
+    const std::string wanted_lines[3] = {"narrator:0", "narratorHotkey:false", "onboardAccessibility:false"};
+    bool found[3] = {false, false, false};
+
+    std::string result;
+    std::istringstream lines(content);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::string::size_type colon = line.find(':');
+        const std::string key = (colon == std::string::npos) ? line : line.substr(0, colon);
+        int wanted_index = -1;
+        for (int i = 0; i < 3; ++i) {
+            if (key == wanted_keys[i] || (i == 0 && key == "narratorEnabled")) wanted_index = i;
+        }
+        if (wanted_index >= 0) {
+            if (!found[wanted_index]) {
+                result += wanted_lines[wanted_index];
+                result += '\n';
+                found[wanted_index] = true;
+            }
+        } else {
+            result += line;
+            result += '\n';
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!found[i]) {
+            result += wanted_lines[i];
+            result += '\n';
+        }
+    }
+
+    if (result == content) return;
+    if (!safety::atomic_write(options_path, result)) {
+        LOG_WARN("Could not disable narrator in options.txt: " << options_path.string());
+    }
+}
+
 static bool launch_impl(const std::string& nickname_raw,
                         const std::string& version,
                         const std::string& mc_version_hint,
@@ -688,6 +751,8 @@ static bool launch_impl(const std::string& nickname_raw,
         LOG_ERROR("Version directory escapes versions root");
         return false;
     }
+
+    disable_narrator_in_options(game_dir);
 
     JavaManager javaManager;
     std::string java_path;
