@@ -1,6 +1,7 @@
 #include "logger.h"
 #include "paths.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -116,16 +117,19 @@ void write_line_locked(const std::string& line) {
 } // anonymous namespace
 
 // ====== global state (external linkage) ======
-Level g_min_level = Level::Info;
+std::atomic<Level> g_min_level{Level::Info};
 
 void set_min_level(Level level) {
-    std::lock_guard<std::mutex> lk(g_mutex);
-    g_min_level = level;
+    g_min_level.store(level, std::memory_order_release);
 }
 
 Level min_level() {
-    std::lock_guard<std::mutex> lk(g_mutex);
-    return g_min_level;
+    return g_min_level.load(std::memory_order_acquire);
+}
+
+bool would_log(Level level) {
+    return static_cast<int>(level) >=
+           static_cast<int>(g_min_level.load(std::memory_order_acquire));
 }
 
 // ====== public API ======
@@ -184,7 +188,7 @@ void init(const char* argv0) {
 }
 
 void write(Level level, const std::string& message) {
-    if (static_cast<int>(level) < static_cast<int>(g_min_level)) return;
+    if (!would_log(level)) return;
 
     const std::string line =
         "[" + timestamp() + "] [" + level_name(level) + "] " + message;
