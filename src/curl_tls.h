@@ -3,16 +3,19 @@
 
 namespace curl_tls {
 
-// Режим, который войдёт в силу для всех новых easy-хэндлов,
-// а также причина ошибки (для логирования и текста ошибки в UI).
+// Режим для новых easy-хэндлов и причина ошибки
+// (для логирования и текста ошибки в UI).
 struct Result {
-    bool native_ca_active;   // системное хранилище доступно и будет использоваться
-    bool ca_info_active;     // cacert.pem найден и привязан через CURLOPT_CAINFO
-    std::string error;       // ненулевой — если оба способа недоступны
+    bool native_ca_active = false; // используется хранилище Windows
+    bool ca_info_active = false;   // используется cacert.pem
+    std::string error;             // непустая строка, если инициализация не удалась
 };
 
+// Потокобезопасна, инициализация выполняется один раз.
 Result initialize();
 
+// curl_easy_handle имеет тип CURL*.
+// false: хэндл пустой или настроить TLS не удалось.
 bool apply(void* curl_easy_handle);
 
 } // namespace curl_tls
