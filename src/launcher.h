@@ -1,6 +1,7 @@
 #pragma once
 
 #include "instance.h"
+#include "instance_manager.h"
 #include "mod_loader.h"
 
 #include <atomic>
@@ -96,7 +97,7 @@ private:
     void reload_versions();
 
     void handle_play_button();
-    void play_worker(Config cfg, bool install_mods, UiLang lang);
+    void play_worker(Config cfg, bool install_mods, const L10n& L);
 
     const L10n& tr() const;
 
