@@ -1,12 +1,20 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <curl/curl.h>
 #include <openssl/evp.h>
@@ -104,20 +112,20 @@ inline std::string to_lower(std::string s) {
 
 inline bool digest_file(const fs::path& path, const EVP_MD* md, std::string& out_hex) {
 #ifdef _WIN32
-    FILE* f = _wfopen(path.c_str(), L"rb");
+    FILE* f = _wfopen(path.wstring().c_str(), L"rb");
 #else
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = std::fopen(path.c_str(), "rb");
 #endif
     if (!f) return false;
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
-    if (!ctx || EVP_DigestInit_ex(ctx.get(), md, nullptr) != 1) { fclose(f); return false; }
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), md, nullptr) != 1) { std::fclose(f); return false; }
     unsigned char buf[16384];
     size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-        if (EVP_DigestUpdate(ctx.get(), buf, n) != 1) { fclose(f); return false; }
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (EVP_DigestUpdate(ctx.get(), buf, n) != 1) { std::fclose(f); return false; }
     }
-    bool read_ok = !ferror(f);
-    fclose(f);
+    bool read_ok = !std::ferror(f);
+    std::fclose(f);
     if (!read_ok) return false;
     unsigned char out[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
@@ -213,6 +221,18 @@ inline size_t sink_cb(void* p, size_t sz, size_t n, void* ud) {
     s->buf->append(static_cast<char*>(p), add);
     return add;
 }
+
+inline std::string unique_tmp_suffix() {
+    static std::atomic<unsigned long long> counter{0};
+    const auto seq = counter.fetch_add(1, std::memory_order_relaxed);
+    const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+#ifdef _WIN32
+    const long pid = static_cast<long>(_getpid());
+#else
+    const long pid = static_cast<long>(::getpid());
+#endif
+    return ".tmp." + std::to_string(pid) + "." + std::to_string(ticks) + "." + std::to_string(seq);
+}
 }  // namespace detail
 
 inline HttpResult http_get(const std::string& url,
@@ -272,20 +292,27 @@ inline void scrub_java_env() {
 // 5. Файлы
 // ---------------------------------------------------------------------------
 
-// Атомарная запись: .tmp + rename.
+// Атомарная запись: уникальный .tmp + rename.
 inline bool atomic_write(const fs::path& path, const std::string& content) {
     fs::path tmp = path;
-    tmp += ".tmp";
+    tmp += detail::unique_tmp_suffix();
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
-        out.write(content.data(), (std::streamsize)content.size());
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
         out.flush();
-        if (!out) { std::error_code ec; fs::remove(tmp, ec); return false; }
+        if (!out) {
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            return false;
+        }
     }
     std::error_code ec;
     fs::rename(tmp, path, ec);
-    if (ec) { fs::remove(tmp, ec); return false; }
+    if (ec) {
+        fs::remove(tmp, ec);
+        return false;
+    }
     return true;
 }
 
