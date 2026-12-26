@@ -66,7 +66,8 @@ ProcessResult run(const fs::path& exe, const std::vector<std::string>& args,
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
     si.hStdOutput = hLog;
     si.hStdError  = hLog;
     si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);

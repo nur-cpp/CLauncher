@@ -33,6 +33,54 @@ bool JavaManager::fileExists(const fs::path& path)
 
 static std::string execCommandFirstLine(const std::string& cmd)
 {
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, cmd.c_str(), -1, nullptr, 0);
+    if (wlen <= 0) return "";
+    std::wstring wcmd(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, cmd.c_str(), -1, wcmd.data(), wlen);
+    wcmd.resize(static_cast<size_t>(wlen - 1));
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return "";
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWrite;
+    si.hStdError  = hWrite;
+    si.hStdInput  = nullptr;
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(hWrite);
+    if (!ok) {
+        CloseHandle(hRead);
+        return "";
+    }
+
+    std::string result;
+    char chunk[512];
+    DWORD n = 0;
+    while (ReadFile(hRead, chunk, sizeof(chunk), &n, nullptr) && n > 0) {
+        result.append(chunk, n);
+        if (result.find('\n') != std::string::npos) break;
+    }
+    CloseHandle(hRead);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    auto nl = result.find('\n');
+    if (nl != std::string::npos) result.resize(nl);
+    if (!result.empty() && result.back() == '\r') result.pop_back();
+    return result;
+#else
     FILE* pipe = popen(cmd.c_str(), "r");
     if (!pipe) return "";
 
@@ -44,6 +92,7 @@ static std::string execCommandFirstLine(const std::string& cmd)
     }
     pclose(pipe);
     return result;
+#endif
 }
 
 static size_t http_write_cb(void* ptr, size_t size, size_t nmemb, FILE* file)

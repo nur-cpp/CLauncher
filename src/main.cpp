@@ -14,6 +14,12 @@
 #endif
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (HWND console = GetConsoleWindow()) {
+        ShowWindow(console, SW_HIDE);
+        FreeConsole();
+    }
+#endif
     // 1. СНАЧАЛА инициализируем логгер. Теперь мы увидим любые ошибки.
     logger::init(argc > 0 ? argv[0] : nullptr);
 

@@ -303,7 +303,8 @@ static int query_java_major_version(const fs::path& java_path) {
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
     si.hStdOutput = hWrite;
     si.hStdError  = hWrite;
     si.hStdInput  = nullptr;
@@ -553,7 +554,7 @@ static int run_java(const fs::path& java_path, const std::vector<std::string>& a
     }
     if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr,
                         logf != INVALID_HANDLE_VALUE,
-                        CREATE_UNICODE_ENVIRONMENT,
+                        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
                         nullptr, nullptr, &si, &pi)) {
         DWORD err = GetLastError();
         LOG_ERROR("CreateProcessW failed, GetLastError=" << err);

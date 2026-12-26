@@ -88,6 +88,7 @@ add_executable(CLauncher ${SOURCES})
 # windres processes .rc automatically when file is added to sources.
 if(WIN32)
     target_sources(CLauncher PRIVATE clauncher.rc)
+    set_target_properties(CLauncher PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
 
 # ========== LINK LIBRARIES ==========
