@@ -54,7 +54,12 @@ set(SOURCES
     src/java_launcher.cpp
     src/MinecraftInstaller.cpp
     src/Downloader.cpp
+    src/Downloader_http.cpp
+    src/Downloader_pool.cpp
+    src/Downloader_install.cpp
     src/ModLoaders.cpp
+    src/ModLoaders_fabric.cpp
+    src/ModLoaders_forge.cpp
     src/JavaManager.cpp
     src/ProcessRunner.cpp
     src/logger.cpp
