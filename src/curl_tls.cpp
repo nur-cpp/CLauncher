@@ -70,18 +70,43 @@ bool has_native_ca() {
 #endif
 
 // Проверяем, что это читаемый PEM-бандл, а не случайный файл.
-bool valid_bundle(const fs::path& cert) {
+// В бандлах из MSYS2/CI первая строка может быть комментарием (# ...),
+// поэтому BEGIN CERTIFICATE ищем в первых 8 КБ, а не только в первой строке.
+bool valid_bundle(const fs::path& cert, std::string& reason) {
     std::error_code ec;
-    if (!fs::is_regular_file(cert, ec)) return false;
+    if (!fs::exists(cert, ec)) {
+        reason = ec ? ("exists failed: " + ec.message()) : "does not exist";
+        return false;
+    }
+    if (!fs::is_regular_file(cert, ec)) {
+        reason = ec ? ("is_regular_file failed: " + ec.message())
+                    : "not a regular file";
+        return false;
+    }
     const auto size = fs::file_size(cert, ec);
-    if (ec || size <= 10 * 1024) return false;
+    if (ec) {
+        reason = "file_size failed: " + ec.message();
+        return false;
+    }
+    if (size <= 10 * 1024) {
+        reason = "size <= 10 KB (" + std::to_string(size) + " bytes)";
+        return false;
+    }
 
     std::ifstream file(cert, std::ios::binary);
-    if (!file) return false;
-    std::string first;
-    if (!std::getline(file, first)) return false;
-    if (!first.empty() && first.back() == '\r') first.pop_back();
-    return first == "-----BEGIN CERTIFICATE-----";
+    if (!file) {
+        reason = "failed to open";
+        return false;
+    }
+    std::string head(8192, '\0');
+    file.read(head.data(), static_cast<std::streamsize>(head.size()));
+    head.resize(static_cast<size_t>(file.gcount()));
+    if (head.find("-----BEGIN CERTIFICATE-----") == std::string::npos) {
+        reason = "BEGIN CERTIFICATE not found in first 8 KB";
+        return false;
+    }
+    reason = "ok";
+    return true;
 }
 
 bool load_bundle() {
@@ -93,7 +118,10 @@ bool load_bundle() {
     candidates.push_back(fs::current_path(ec) / "cacert.pem");
 
     for (const fs::path& cert : candidates) {
-        if (!valid_bundle(cert)) continue;
+        std::string reason;
+        const bool ok = valid_bundle(cert, reason);
+        LOG_INFO("TLS: CA candidate: " << to_utf8(cert) << " -> " << reason);
+        if (!ok) continue;
         g_ca_info_path = to_utf8(cert);
         g_result.ca_info_active = true;
         LOG_INFO("TLS: using local CA bundle: " << g_ca_info_path);
