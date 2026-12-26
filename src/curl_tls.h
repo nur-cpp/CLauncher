@@ -18,4 +18,7 @@ Result initialize();
 // false: хэндл пустой или настроить TLS не удалось.
 bool apply(void* curl_easy_handle);
 
+// Путь к найденному cacert.pem в UTF-8 (пусто, если используется нативный CA).
+std::string ca_bundle_path();
+
 } // namespace curl_tls

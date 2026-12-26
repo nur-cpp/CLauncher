@@ -1,5 +1,6 @@
 #include "curl_tls.h"
 #include "logger.h"
+#include "paths.h"
 
 #include <curl/curl.h>
 
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -27,7 +29,6 @@ Result g_result;              // заполняется один раз в init_
 bool g_ready = false;         // curl_global_init прошёл успешно
 bool g_native_ca = false;
 std::string g_ca_info_path;   // UTF-8
-std::string g_ca_blob;        // содержимое cacert.pem, живёт до конца программы
 
 // Каталог исполняемого файла. Пустой путь, если определить не удалось:
 // на текущий каталог не откатываемся, туда могут подложить чужой cacert.pem.
@@ -58,43 +59,47 @@ std::string to_utf8(const fs::path& p) {
 }
 
 #ifdef _WIN32
-// Может ли активный TLS-бэкенд использовать системное хранилище Windows.
-// Активный бэкенд стоит в начале ssl_version, неактивные - в скобках.
+// Системное хранилище Windows умеет только Schannel. OpenSSL-сборка libcurl
+// не поддерживает CURLSSLOPT_NATIVE_CA и требует CAINFO с путём к бандлу.
 bool has_native_ca() {
     const curl_version_info_data* info = curl_version_info(CURLVERSION_NOW);
     if (!info || !info->ssl_version) return false;
     const std::string ssl = info->ssl_version;
-
-    // Schannel использует хранилище Windows по умолчанию.
-    if (ssl.rfind("Schannel", 0) == 0) return true;
-
-#if LIBCURL_VERSION_NUM >= 0x074700  // 7.71.0
-    // OpenSSL умеет это через CURLSSLOPT_NATIVE_CA.
-    if (ssl.rfind("OpenSSL", 0) == 0) return info->version_num >= 0x074700;
-#endif
-    return false;
+    return ssl.rfind("Schannel", 0) == 0;
 }
 #endif
 
-void load_bundle() {
-    const fs::path dir = exe_dir();
-    if (dir.empty()) return;
-
-    const fs::path cert = dir / "cacert.pem";
+// Проверяем, что это читаемый PEM-бандл, а не случайный файл.
+bool valid_bundle(const fs::path& cert) {
     std::error_code ec;
-    if (!fs::is_regular_file(cert, ec)) return;
+    if (!fs::is_regular_file(cert, ec)) return false;
+    const auto size = fs::file_size(cert, ec);
+    if (ec || size <= 10 * 1024) return false;
 
     std::ifstream file(cert, std::ios::binary);
-    if (!file) return;
+    if (!file) return false;
+    std::string first;
+    if (!std::getline(file, first)) return false;
+    if (!first.empty() && first.back() == '\r') first.pop_back();
+    return first == "-----BEGIN CERTIFICATE-----";
+}
 
-    std::string data{std::istreambuf_iterator<char>(file),
-                     std::istreambuf_iterator<char>()};
-    if (data.empty()) return;
+bool load_bundle() {
+    std::error_code ec;
+    std::vector<fs::path> candidates;
+    if (const fs::path dir = exe_dir(); !dir.empty())
+        candidates.push_back(dir / "cacert.pem");
+    candidates.push_back(launcher_paths::launcher_dir() / "cacert.pem");
+    candidates.push_back(fs::current_path(ec) / "cacert.pem");
 
-    g_ca_blob = std::move(data);
-    g_ca_info_path = to_utf8(cert);
-    g_result.ca_info_active = true;
-    LOG_INFO("TLS: using CA bundle: " << g_ca_info_path);
+    for (const fs::path& cert : candidates) {
+        if (!valid_bundle(cert)) continue;
+        g_ca_info_path = to_utf8(cert);
+        g_result.ca_info_active = true;
+        LOG_INFO("TLS: using local CA bundle: " << g_ca_info_path);
+        return true;
+    }
+    return false;
 }
 
 void init_impl() {
@@ -111,19 +116,19 @@ void init_impl() {
     if (has_native_ca()) {
         g_native_ca = true;
         g_result.native_ca_active = true;
-        LOG_INFO("TLS: using Windows native CA store");
+        LOG_INFO("TLS: using Schannel native CA store.");
         return;
     }
-    LOG_WARN("TLS: native CA store unavailable, trying cacert.pem");
+    LOG_WARN("TLS: non-Schannel backend, trying local cacert.pem");
 #endif
 
     load_bundle();
 
-    if (!g_result.ca_info_active) {
+    if (!g_result.ca_info_active && !g_result.native_ca_active) {
 #ifdef _WIN32
         g_result.error =
             "No TLS CA source: native store unavailable and no readable "
-            "cacert.pem next to the exe.";
+            "cacert.pem next to the exe, in launcher dir, or in cwd.";
         LOG_ERROR(g_result.error);
 #else
         LOG_INFO("TLS: no local cacert.pem; relying on system CA store");
@@ -136,6 +141,11 @@ void init_impl() {
 Result initialize() {
     std::call_once(g_once, init_impl);
     return g_result;
+}
+
+std::string ca_bundle_path() {
+    std::call_once(g_once, init_impl);
+    return g_ca_info_path;
 }
 
 // Проверку сертификатов нигде не отключаем.
@@ -158,22 +168,17 @@ bool apply(void* curl_easy_handle) {
 #endif
     }
 
-    if (!g_ca_blob.empty()) {
-#if LIBCURL_VERSION_NUM >= 0x074D00  // 7.77.0
-        // Передаём содержимое, а не путь: нет проблем с кириллицей в пути.
-        curl_blob blob{};
-        blob.data = g_ca_blob.data();
-        blob.len = g_ca_blob.size();
-        blob.flags = CURL_BLOB_NOCOPY;
-        if (curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &blob) == CURLE_OK) {
-            return true;
-        }
-#endif
-        return curl_easy_setopt(curl, CURLOPT_CAINFO,
-                                g_ca_info_path.c_str()) == CURLE_OK;
+    if (!g_ca_info_path.empty()) {
+        if (curl_easy_setopt(curl, CURLOPT_CAINFO, g_ca_info_path.c_str()) != CURLE_OK)
+            return false;
+        if (curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) != CURLE_OK)
+            return false;
+        if (curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK)
+            return false;
+        return true;
     }
 
-    // Linux: системное хранилище. Windows без источника CA: false.
+    // Linux без локального бандла: системное хранилище.
     return g_result.error.empty();
 }
 
