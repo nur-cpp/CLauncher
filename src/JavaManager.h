@@ -8,6 +8,11 @@ struct JavaInstance {
     std::filesystem::path manual_path;
 };
 
+// Распаковка zip (Java runtime, natives) через miniz; пути wide/UTF-8.
+bool extractZipWithMiniz(const std::filesystem::path& archivePath,
+                         const std::filesystem::path& destDir,
+                         std::string& errOut);
+
 class JavaManager
 {
 public:

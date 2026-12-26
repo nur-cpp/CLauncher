@@ -33,6 +33,54 @@ bool JavaManager::fileExists(const fs::path& path)
 
 static std::string execCommandFirstLine(const std::string& cmd)
 {
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, cmd.c_str(), -1, nullptr, 0);
+    if (wlen <= 0) return "";
+    std::wstring wcmd(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, cmd.c_str(), -1, wcmd.data(), wlen);
+    wcmd.resize(static_cast<size_t>(wlen - 1));
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return "";
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWrite;
+    si.hStdError  = hWrite;
+    si.hStdInput  = nullptr;
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(hWrite);
+    if (!ok) {
+        CloseHandle(hRead);
+        return "";
+    }
+
+    std::string result;
+    char chunk[512];
+    DWORD n = 0;
+    while (ReadFile(hRead, chunk, sizeof(chunk), &n, nullptr) && n > 0) {
+        result.append(chunk, n);
+        if (result.find('\n') != std::string::npos) break;
+    }
+    CloseHandle(hRead);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    auto nl = result.find('\n');
+    if (nl != std::string::npos) result.resize(nl);
+    if (!result.empty() && result.back() == '\r') result.pop_back();
+    return result;
+#else
     FILE* pipe = popen(cmd.c_str(), "r");
     if (!pipe) return "";
 
@@ -44,6 +92,7 @@ static std::string execCommandFirstLine(const std::string& cmd)
     }
     pclose(pipe);
     return result;
+#endif
 }
 
 static size_t http_write_cb(void* ptr, size_t size, size_t nmemb, FILE* file)
@@ -98,9 +147,16 @@ static bool http_download_file(const std::string& url, const fs::path& path)
     return ok;
 }
 
+static std::string pathToUtf8(const fs::path& p)
+{
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
 static bool isSafeRelativeEntry(const std::string& rawName, fs::path& outRelPath)
 {
     if (rawName.empty()) return false;
+    if (rawName.find('\0') != std::string::npos) return false;
 
     std::string normalized = rawName;
     for (char& c : normalized) {
@@ -110,73 +166,172 @@ static bool isSafeRelativeEntry(const std::string& rawName, fs::path& outRelPath
     while (!normalized.empty() && normalized.front() == '/') {
         normalized.erase(normalized.begin());
     }
+    // Отклоняем Windows drive/UNC и alternate data streams.
+    if (normalized.find(':') != std::string::npos) return false;
+    while (!normalized.empty() && normalized.back() == '/') normalized.pop_back();
     if (normalized.empty()) return false;
 
     fs::path rel(normalized);
+    rel = rel.lexically_normal();
+    if (rel.empty() || rel.is_absolute() || rel.has_root_name() || rel.has_root_directory())
+        return false;
     for (const auto& part : rel) {
-        if (part == "..") {
-            return false;
-        }
+        if (part == ".." || part == "." || part.empty()) return false;
     }
 
     outRelPath = rel;
     return true;
 }
 
-static bool extractZipWithMiniz(const fs::path& archivePath, const fs::path& destDir, std::string& errOut)
+static bool readFileAll(const fs::path& path, std::vector<unsigned char>& out, std::string& err)
 {
-    mz_zip_archive zip;
-    std::memset(&zip, 0, sizeof(zip));
+#ifdef _WIN32
+    FILE* f = _wfopen(path.c_str(), L"rb");
+#else
+    FILE* f = std::fopen(path.string().c_str(), "rb");
+#endif
+    if (!f) {
+        err = "cannot open file (errno=" + std::to_string(errno) + ")";
+        return false;
+    }
+    out.clear();
+    unsigned char buf[16384];
+    size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+        out.insert(out.end(), buf, buf + n);
+    }
+    const bool ok = !std::ferror(f);
+    std::fclose(f);
+    if (!ok) err = "read error";
+    return ok;
+}
 
-    const std::string archiveUtf8 = archivePath.string();
-    if (!mz_zip_reader_init_file(&zip, archiveUtf8.c_str(), 0)) {
-        errOut = "mz_zip_reader_init_file failed for " + archiveUtf8;
+static bool writeFileBytes(const fs::path& path, const void* data, size_t size, std::string& err)
+{
+#ifdef _WIN32
+    FILE* f = _wfopen(path.c_str(), L"wb");
+#else
+    FILE* f = std::fopen(path.string().c_str(), "wb");
+#endif
+    if (!f) {
+        err = "cannot open file for writing (errno=" + std::to_string(errno) + ")";
+        return false;
+    }
+    bool ok = true;
+    if (size > 0 && std::fwrite(data, 1, size, f) != size) ok = false;
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) err = "write failed";
+    return ok;
+}
+
+bool extractZipWithMiniz(const fs::path& archivePathIn, const fs::path& destDirIn, std::string& errOut)
+{
+    const fs::path archivePath = archivePathIn.lexically_normal().make_preferred();
+    const fs::path destDir = destDirIn.lexically_normal().make_preferred();
+
+    std::error_code ec;
+    fs::create_directories(destDir, ec);
+    if (ec) {
+        errOut = "Failed to create destination directory " + pathToUtf8(destDir) + ": " + ec.message();
+        LOG_ERROR(errOut);
         return false;
     }
 
-    const mz_uint numFiles = mz_zip_reader_get_num_files(&zip);
-    std::error_code ec;
+    std::vector<unsigned char> archiveBytes;
+    std::string readErr;
+    if (!readFileAll(archivePath, archiveBytes, readErr)) {
+        errOut = "Cannot read archive " + pathToUtf8(archivePath) + ": " + readErr;
+        LOG_ERROR(errOut);
+        return false;
+    }
 
+    mz_zip_archive zip;
+    std::memset(&zip, 0, sizeof(zip));
+    if (!mz_zip_reader_init_mem(&zip, archiveBytes.data(), archiveBytes.size(), 0)) {
+        const int code = static_cast<int>(mz_zip_get_last_error(&zip));
+        errOut = "mz_zip_reader_init_mem failed for " + pathToUtf8(archivePath) +
+                 " (miniz error " + std::to_string(code) + ": " +
+                 mz_zip_get_error_string(static_cast<mz_zip_error>(code)) + ")";
+        LOG_ERROR(errOut);
+        return false;
+    }
+
+    auto fail = [&](const std::string& msg) {
+        errOut = msg;
+        LOG_ERROR(msg);
+        mz_zip_reader_end(&zip);
+        return false;
+    };
+
+    const mz_uint numFiles = mz_zip_reader_get_num_files(&zip);
+    LOG_INFO("extractZipWithMiniz: " << pathToUtf8(archivePath) << " -> " << pathToUtf8(destDir)
+             << " (" << numFiles << " entries)");
+
+    size_t extractedCount = 0;
     for (mz_uint i = 0; i < numFiles; ++i) {
         mz_zip_archive_file_stat stat;
         if (!mz_zip_reader_file_stat(&zip, i, &stat)) {
-            errOut = "Failed to read file stat at index " + std::to_string(i);
-            mz_zip_reader_end(&zip);
-            return false;
+            const int code = static_cast<int>(mz_zip_get_last_error(&zip));
+            return fail("Failed to read file stat at index " + std::to_string(i) +
+                        " (miniz error " + std::to_string(code) + ": " +
+                        mz_zip_get_error_string(static_cast<mz_zip_error>(code)) + ")");
         }
+
+        const std::string rawName = stat.m_filename;
+        const bool isDir = stat.m_is_directory != 0 ||
+                           mz_zip_reader_is_file_a_directory(&zip, i) != 0 ||
+                           (!rawName.empty() && (rawName.back() == '/' || rawName.back() == '\\'));
 
         fs::path relPath;
-        if (!isSafeRelativeEntry(stat.m_filename, relPath)) {
-            errOut = std::string("Unsafe entry path in archive: ") + stat.m_filename;
-            mz_zip_reader_end(&zip);
-            return false;
+        if (!isSafeRelativeEntry(rawName, relPath)) {
+            if (isDir) {
+                LOG_INFO("extract: skip unsafe directory entry: " << rawName);
+                continue;
+            }
+            return fail(std::string("Unsafe entry path in archive: ") + rawName);
         }
 
-        const fs::path outPath = destDir / relPath;
-        const bool isDir = mz_zip_reader_is_file_a_directory(&zip, i) != 0;
+        const fs::path outPath = (destDir / relPath).lexically_normal().make_preferred();
 
         if (isDir) {
             fs::create_directories(outPath, ec);
             if (ec) {
-                errOut = "Failed to create directory " + outPath.string() + ": " + ec.message();
-                mz_zip_reader_end(&zip);
-                return false;
+                return fail("Failed to create directory " + pathToUtf8(outPath) + ": " + ec.message());
             }
             continue;
         }
 
         fs::create_directories(outPath.parent_path(), ec);
         if (ec) {
-            errOut = "Failed to create parent directory for " + outPath.string() + ": " + ec.message();
-            mz_zip_reader_end(&zip);
-            return false;
+            return fail("Failed to create parent directory for " + pathToUtf8(outPath) + ": " + ec.message());
         }
 
-        if (!mz_zip_reader_extract_to_file(&zip, i, outPath.string().c_str(), 0)) {
-            errOut = "Failed to extract entry: " + relPath.string();
-            mz_zip_reader_end(&zip);
-            return false;
+        if (stat.m_uncomp_size == 0) {
+            std::string writeErr;
+            if (!writeFileBytes(outPath, nullptr, 0, writeErr)) {
+                return fail("Failed to write empty entry '" + rawName + "' to " +
+                            pathToUtf8(outPath) + ": " + writeErr);
+            }
+        } else {
+            size_t extractedSize = 0;
+            void* data = mz_zip_reader_extract_to_heap(&zip, i, &extractedSize, 0);
+            if (!data) {
+                const int code = static_cast<int>(mz_zip_get_last_error(&zip));
+                return fail("Failed to extract entry '" + rawName + "' to " + pathToUtf8(outPath) +
+                            " (miniz error " + std::to_string(code) + ": " +
+                            mz_zip_get_error_string(static_cast<mz_zip_error>(code)) + ")");
+            }
+            std::string writeErr;
+            const bool written = writeFileBytes(outPath, data, extractedSize, writeErr);
+            mz_free(data);
+            if (!written) {
+                return fail("Failed to write entry '" + rawName + "' to " +
+                            pathToUtf8(outPath) + ": " + writeErr);
+            }
         }
+
+        LOG_INFO("extract: " << rawName << " -> " << pathToUtf8(outPath));
+        ++extractedCount;
 
 #ifndef _WIN32
         const uint32_t unixMode = (stat.m_external_attr >> 16) & 07777;
@@ -187,6 +342,8 @@ static bool extractZipWithMiniz(const fs::path& archivePath, const fs::path& des
     }
 
     mz_zip_reader_end(&zip);
+    LOG_INFO("extractZipWithMiniz: extracted " << extractedCount << " files from "
+             << pathToUtf8(archivePath));
     return true;
 }
 

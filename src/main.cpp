@@ -14,6 +14,12 @@
 #endif
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (HWND console = GetConsoleWindow()) {
+        ShowWindow(console, SW_HIDE);
+        FreeConsole();
+    }
+#endif
     // 1. СНАЧАЛА инициализируем логгер. Теперь мы увидим любые ошибки.
     logger::init(argc > 0 ? argv[0] : nullptr);
 
@@ -33,6 +39,13 @@ int main(int argc, char** argv) {
 
     // 3. Инициализация TLS
     curl_tls::initialize();
+#ifdef _WIN32
+    // Страховка для curl-вызовов в обход curl_tls::apply.
+    if (const std::string ca = curl_tls::ca_bundle_path(); !ca.empty()) {
+        _putenv_s("CURL_CA_BUNDLE", ca.c_str());
+        _putenv_s("SSL_CERT_FILE", ca.c_str());
+    }
+#endif
 
     try {
         Launcher launcher;

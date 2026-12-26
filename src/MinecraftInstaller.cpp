@@ -59,8 +59,9 @@ namespace MinecraftInstaller {
 }
 
 namespace {
-    bool ensure_natives(const fs::path& version_dir, const json& metadata) {
-        fs::path natives_dir = version_dir / "natives";
+    bool ensure_natives(const fs::path& version_dir_in, const json& metadata) {
+        const fs::path version_dir = version_dir_in.lexically_normal().make_preferred();
+        fs::path natives_dir = (version_dir / "natives").lexically_normal().make_preferred();
         fs::create_directories(natives_dir);
 #if defined(_WIN32)
         const std::string native_classifier = "natives-windows";
@@ -90,6 +91,7 @@ namespace {
             const std::string path = native_info.value("path", std::string());
             std::string native_sha = native_info.value("sha1", std::string());
             fs::path dest_jar = safety::join_checked(version_dir / "libraries", path);
+            if (!dest_jar.empty()) dest_jar = dest_jar.lexically_normal().make_preferred();
             if (dest_jar.empty()) {
                 set_install_error("Unsafe native library path in metadata");
                 return false;
@@ -100,7 +102,7 @@ namespace {
         }
         if (native_jars.empty()) return true;
         std::sort(jar_ids.begin(), jar_ids.end());
-        fs::path marker = natives_dir / ".extracted-jars";
+        fs::path marker = (natives_dir / ".extracted-jars").lexically_normal().make_preferred();
         bool marker_ok = false;
         if (fs::exists(marker)) {
             std::vector<std::string> saved;
@@ -118,14 +120,8 @@ namespace {
         }
         if (marker_ok && natives_have_files) return true;
 
-#ifndef _WIN32
-        if (std::system("command -v unzip >/dev/null 2>&1") != 0) {
-            set_install_error("unzip is not installed.");
-            return false;
-        }
-#endif
         for (size_t i = 0; i < native_jars.size(); ++i) {
-            const auto& jar = native_jars[i];
+            const fs::path jar = native_jars[i].lexically_normal().make_preferred();
             std::string native_sha, url;
             for (const auto& library : metadata["libraries"]) {
                 if (!library.is_object() || !library_allowed(library)) continue;
@@ -135,8 +131,9 @@ namespace {
                     !downloads["classifiers"].contains(native_classifier)) continue;
                 const auto& info = downloads["classifiers"][native_classifier];
                 if (!info.is_object()) continue;
-                const fs::path candidate = safety::join_checked(
+                fs::path candidate = safety::join_checked(
                     version_dir / "libraries", info.value("path", std::string()));
+                if (!candidate.empty()) candidate = candidate.lexically_normal().make_preferred();
                 if (!candidate.empty() && candidate == jar) {
                     url = info["url"]; native_sha = info.value("sha1", ""); break;
                 }
@@ -148,14 +145,11 @@ namespace {
             }
             const auto jar_u8 = jar.u8string();
             const std::string jar_path_utf8(reinterpret_cast<const char*>(jar_u8.data()), jar_u8.size());
-            const auto natives_dir_u8 = natives_dir.u8string();
-            const std::string natives_path_utf8(reinterpret_cast<const char*>(natives_dir_u8.data()), natives_dir_u8.size());
-#ifdef _WIN32
-            std::string cmd = "tar -xf \"" + jar_path_utf8 + "\" -C \"" + natives_path_utf8 + "\"";
-#else
-            std::string cmd = "unzip -o -q \"" + jar_path_utf8 + "\" -d \"" + natives_path_utf8 + "\"";
-#endif
-            if (std::system(cmd.c_str()) != 0) { set_install_error("Failed to extract natives: " + jar_path_utf8); return false; }
+            std::string extractErr;
+            if (!extractZipWithMiniz(jar, natives_dir, extractErr)) {
+                set_install_error("Failed to extract natives: " + jar_path_utf8 + ": " + extractErr);
+                return false;
+            }
         }
         std::ofstream marker_out(marker);
         if (marker_out) { for (const auto& line : jar_ids) marker_out << line << '\n'; }
